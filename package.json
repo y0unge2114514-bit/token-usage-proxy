@@ -1,0 +1,13 @@
+{
+  "name": "token-usage-proxy",
+  "version": "0.1.0",
+  "description": "Localhost-only multi-provider token usage gateway and dashboard",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

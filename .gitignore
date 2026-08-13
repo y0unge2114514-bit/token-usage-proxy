@@ -1,0 +1,35 @@
+# Runtime and user data
+# Never commit API keys, PATs, cookies, prompts, usage history, or encrypted secrets.
+data/*
+!data/.gitkeep
+!data/config.example.json
+
+# Local archives and runtime state
+Token用量历史保险库.jsonl
+token-usage-center.pid
+*.jsonl
+*.log
+
+# Build and publish output
+dist/
+exe-host/bin/
+exe-host/obj/
+
+# Embedded runtime extraction and local app state
+runtime/
+AppSettings.json
+
+# Backups and editor/OS files
+*.bak
+*.bak-*
+*.tmp
+nul
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Node/.NET local artifacts
+node_modules/
+*.user
+*.suo

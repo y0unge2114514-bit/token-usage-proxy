@@ -1,0 +1,68 @@
+<Application x:Class="TokenUsageCenter.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             ShutdownMode="OnExplicitShutdown">
+    <Application.Resources>
+        <SolidColorBrush x:Key="PanelBrush" Color="#101827" />
+        <SolidColorBrush x:Key="PanelBorderBrush" Color="#29405A" />
+        <SolidColorBrush x:Key="TextBrush" Color="#EAF2FF" />
+        <SolidColorBrush x:Key="MutedBrush" Color="#91A4BD" />
+        <SolidColorBrush x:Key="GoodBrush" Color="#72E3D0" />
+        <SolidColorBrush x:Key="WarnBrush" Color="#F7C873" />
+        <SolidColorBrush x:Key="BadBrush" Color="#FF7181" />
+        <Style x:Key="CompactPanel" TargetType="Border">
+            <Setter Property="Background" Value="#162436" />
+            <Setter Property="CornerRadius" Value="9" />
+            <Setter Property="Padding" Value="10,7" />
+            <Setter Property="Margin" Value="0,0,7,0" />
+            <Setter Property="MinWidth" Value="72" />
+        </Style>
+        <Style x:Key="CompactWidePanel" TargetType="Border">
+            <Setter Property="Background" Value="#162436" />
+            <Setter Property="CornerRadius" Value="9" />
+            <Setter Property="Padding" Value="10,7" />
+            <Setter Property="Margin" Value="0,0,7,0" />
+            <Setter Property="Width" Value="176" />
+        </Style>
+        <Style x:Key="CompactLabel" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#91A4BD" />
+            <Setter Property="FontSize" Value="10" />
+        </Style>
+        <Style x:Key="CompactValue" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#EAF2FF" />
+            <Setter Property="FontSize" Value="16" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Margin" Value="0,2,0,0" />
+        </Style>
+        <Style x:Key="CompactSub" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#7188A4" />
+            <Setter Property="FontSize" Value="9" />
+            <Setter Property="Margin" Value="0,2,0,0" />
+        </Style>
+        <Style TargetType="Button">
+            <Setter Property="Foreground" Value="#DCEBFF" />
+            <Setter Property="Background" Value="#18283B" />
+            <Setter Property="BorderBrush" Value="#35516E" />
+            <Setter Property="Padding" Value="9,5" />
+            <Setter Property="Margin" Value="3" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style x:Key="MetricCard" TargetType="Border">
+            <Setter Property="Background" Value="#162436" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Padding" Value="8" />
+            <Setter Property="Margin" Value="0,0,7,0" />
+        </Style>
+        <Style x:Key="MetricLabel" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#91A4BD" />
+            <Setter Property="FontSize" Value="10" />
+        </Style>
+        <Style x:Key="MetricValue" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#EAF2FF" />
+            <Setter Property="FontSize" Value="17" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Margin" Value="0,3,0,0" />
+        </Style>
+
+    </Application.Resources>
+</Application>

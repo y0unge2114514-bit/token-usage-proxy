@@ -1,0 +1,29 @@
+{
+  "version": 6,
+  "defaultSource": "",
+  "runtimeSettings": {
+    "requestBodyLimitMb": 64,
+    "sseBufferLimitMb": 2,
+    "upstreamTimeoutSeconds": 600,
+    "activeLogLines": 50000,
+    "balancePollSeconds": 60,
+    "tokenGuardEnabled": 1,
+    "tokenGuardWindowMinutes": 10,
+    "tokenGuardMaxRequests": 20,
+    "tokenGuardMaxUncachedTokens": 750000,
+    "tokenGuardMaxBodyMb": 8,
+    "tokenGuardBlockMinutes": 15,
+    "tokenGuardNotifyCooldownMinutes": 15
+  },
+  "sourceRoutes": [],
+  "providers": [
+    {
+      "id": "deepseek",
+      "name": "DeepSeek Official",
+      "upstreamBaseUrl": "https://api.deepseek.com",
+      "defaultKeyEncrypted": null,
+      "createdAt": "",
+      "updatedAt": ""
+    }
+  ]
+}
