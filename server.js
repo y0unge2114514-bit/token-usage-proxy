@@ -355,6 +355,10 @@ function refreshBalances(force = false) {
   return balanceFetchPromise;
 }
 function publicBalanceSnapshot(snap) { return { generatedAt: new Date(snap.generatedAt).toISOString(), cacheAgeMs: Date.now() - snap.generatedAt, items: snap.items }; }
+// Unfiltered /api/stats is polled by the tray monitor every few seconds; cache
+// the assembled payload briefly so the event loop is not blocked on repeated
+// full-file aggregation. Repair is a startup/explicit action, not per-poll.
+let statsCache = { expiresAt: 0, payload: null };
 function requestBody(req, max = runtimeSettingBytes('requestBodyLimitMb')) { return new Promise((resolve,reject) => { const chunks=[]; let size=0, settled=false, tooLarge=false; const fail=(error)=>{if(!settled){settled=true;reject(error);}}; req.on('data',c=>{if(tooLarge)return; size+=c.length; if(size>max) { tooLarge=true; req.resume(); fail(Object.assign(new Error(`请求体超过 ${Math.floor(max/1024/1024)}MB 限制`),{statusCode:413,code:'REQUEST_BODY_TOO_LARGE'})); } else chunks.push(c);}); req.on('end',()=>{if(!settled){settled=true;resolve(Buffer.concat(chunks));}}); req.on('error',fail); }); }
 
 // --- Windows DPAPI: no plaintext default API key is written to config.json. ---
@@ -370,9 +374,14 @@ function encryptSecret(secret) { if (!secret) return null; return runPowerShell(
 function decryptSecret(cipher) { if (!cipher) return null; return runPowerShell(DPAPI_UNPROTECT, cipher); }
 
 function initialConfig() { return { version: 6, defaultSource: '', runtimeSettings:{...DEFAULT_RUNTIME_SETTINGS}, sourceRoutes: [], providers: [{ id:'deepseek', name:'DeepSeek 官方', upstreamBaseUrl:'https://api.deepseek.com', defaultKeyEncrypted:null, createdAt:now(), updatedAt:now() }] }; }
+// Config is re-read from disk only when the file changes; this avoids repeated
+// readFileSync on every stats poll (dashboard polls every few seconds).
+let configCache = null;
 function loadConfig() {
   if (!fs.existsSync(CONFIG_FILE)) { const c=initialConfig(); saveConfig(c); return c; }
   try {
+    let st=null; try { st=fs.statSync(CONFIG_FILE); } catch {}
+    if (configCache && st && configCache.mtimeMs===st.mtimeMs && configCache.size===st.size) return configCache.config;
     const c=jsonParse(fs.readFileSync(CONFIG_FILE,'utf8'),'配置');
     if (!Array.isArray(c.providers)) throw new Error();
     if (!Array.isArray(c.sourceRoutes)) c.sourceRoutes=[];
@@ -382,6 +391,7 @@ function loadConfig() {
     const normalized=runtimeSettingsFrom(c);
     if (JSON.stringify(c.runtimeSettings||{}) !== JSON.stringify(normalized)) { c.runtimeSettings=normalized; migrated=true; }
     if (c.version < 6) {c.version=6;migrated=true;}
+    configCache = { mtimeMs: st?st.mtimeMs:0, size: st?st.size:0, config: c };
     if(migrated)saveConfig(c);
     return c;
   } catch { throw new Error(`配置文件损坏：${CONFIG_FILE}`); }
@@ -710,7 +720,16 @@ function appendRecord(record) {
     catch(e) { console.error('[root archive]',e.message); }
   }).catch(e=>console.error('[usage queue]',e.message));
 }
-function readRecords() { return rawRecordLines(LOG_FILE).slice(-runtimeSettingNumber('activeLogLines')).flatMap(line=>{try{return [JSON.parse(line)];}catch{return[];}}); }
+// Parse-heavy callers (e.g. /api/stats polled by the monitor every few seconds)
+// reuse the last parse result while the log file is unchanged.
+let recordsCache = null;
+function readRecords() {
+  let st=null; try { st=fs.statSync(LOG_FILE); } catch {}
+  if (recordsCache && st && recordsCache.mtimeMs===st.mtimeMs && recordsCache.size===st.size) return recordsCache.records;
+  const records = rawRecordLines(LOG_FILE).slice(-runtimeSettingNumber('activeLogLines')).flatMap(line=>{try{return [JSON.parse(line)];}catch{return[];}});
+  recordsCache = { mtimeMs: st?st.mtimeMs:0, size: st?st.size:0, records };
+  return records;
+}
 function writeRecords(records) {
   const temp = LOG_FILE + '.tmp';
   const content = records.length ? records.map(r=>JSON.stringify(r)).join('\n')+'\n' : '';
@@ -890,7 +909,7 @@ async function localApi(req,res,url) {
   if(sourceRouteMatch){const routeId=sourceRouteMatch[1];if(req.method==='GET'&&!routeId)return sendJson(res,200,{routes:sourceRoutes().map(publicSourceRoute)});if(req.method==='POST'&&!routeId){try{const body=jsonParse((await requestBody(req)).toString(),'来源路由');const config=loadConfig();const providerId=cleanName(body.providerId,'绑定 API',48).toLowerCase();if(!config.providers.some(p=>p.id===providerId))throw new Error('绑定 API 不存在，请先在服务商线路中添加');const route={id:cleanName(body.id,'来源路由 ID',48).toLowerCase(),name:cleanName(body.name,'来源名称'),providerId,createdAt:now(),updatedAt:now()};if(!id(route.id))throw new Error('来源路由 ID 只能使用字母、数字、- 或 _');if(config.sourceRoutes.some(x=>x.id===route.id))throw new Error('来源路由 ID 已存在');config.sourceRoutes.push(route);saveConfig(config);return sendJson(res,201,{route:publicSourceRoute(route)});}catch(e){return sendJson(res,400,{error:e.message});}}if(req.method==='DELETE'&&routeId){const config=loadConfig(),index=config.sourceRoutes.findIndex(x=>x.id===routeId);if(index<0)return sendJson(res,404,{error:'来源路由不存在'});config.sourceRoutes.splice(index,1);saveConfig(config);return sendJson(res,200,{ok:true});}return sendJson(res,405,{error:'不支持的来源路由操作'});}
   if(req.method==='GET'&&url.pathname==='/api/balances'){try{const snap=await refreshBalances(false);return sendJson(res,200,publicBalanceSnapshot(snap));}catch{return sendJson(res,500,{error:'余额查询失败'});}}
   if(req.method==='POST'&&url.pathname==='/api/balances/refresh'){const nowMs=Date.now();const remaining=Math.max(0,BALANCE_REFRESH_COOLDOWN_MS-(nowMs-lastManualRefreshAt));if(remaining>0){const snap=balanceSnapshot();return sendJson(res,200,{ok:true,cooledDown:true,cooldownMs:remaining,...(snap?publicBalanceSnapshot(snap):{})});}lastManualRefreshAt=nowMs;try{const snap=await refreshBalances(true);return sendJson(res,200,{ok:true,...publicBalanceSnapshot(snap)});}catch{return sendJson(res,500,{error:'余额刷新失败'});}}
-  if(req.method==='GET'&&url.pathname==='/api/stats'){try{repairCorruptedDimensions();const records=readRecords();const filters={from:url.searchParams.get('from')||'',to:url.searchParams.get('to')||'',providerId:url.searchParams.get('providerId')||'',keyFingerprint:url.searchParams.get('keyFingerprint')||'',model:url.searchParams.get('model')||'',source:url.searchParams.get('source')||'',page:url.searchParams.get('page')||''};const selected=filterRecords(records,filters),selectedAggregate=aggregate(selected);return sendJson(res,200,{generatedAt:now(),providers:providers().map(publicProvider),defaultSource:loadConfig().defaultSource||'',runtimeSettings:publicRuntimeSettings(),tokenGuard:publicTokenGuardStatus(),sourceRoutes:sourceRoutes().map(publicSourceRoute),...aggregate(records),filtered:selectedAggregate.all,filteredHealth:selectedAggregate.health,filteredDimensions:{byProvider:selectedAggregate.byProvider,byKey:selectedAggregate.byKey,byModel:selectedAggregate.byModel,bySource:selectedAggregate.bySource,byPage:selectedAggregate.byPage,recent:selectedAggregate.recent},analytics:buildAnalytics(records,filters)});}catch(e){return sendJson(res,400,{error:e.message});}}
+  if(req.method==='GET'&&url.pathname==='/api/stats'){try{const filters={from:url.searchParams.get('from')||'',to:url.searchParams.get('to')||'',providerId:url.searchParams.get('providerId')||'',keyFingerprint:url.searchParams.get('keyFingerprint')||'',model:url.searchParams.get('model')||'',source:url.searchParams.get('source')||'',page:url.searchParams.get('page')||''};const hasFilter=Object.values(filters).some(Boolean);const nowMs=Date.now();if(!hasFilter&&statsCache.payload&&statsCache.expiresAt>nowMs)return sendJson(res,200,statsCache.payload);const records=readRecords();const selected=filterRecords(records,filters),selectedAggregate=aggregate(selected);const payload={generatedAt:now(),providers:providers().map(publicProvider),defaultSource:loadConfig().defaultSource||'',runtimeSettings:publicRuntimeSettings(),tokenGuard:publicTokenGuardStatus(),sourceRoutes:sourceRoutes().map(publicSourceRoute),...aggregate(records),filtered:selectedAggregate.all,filteredHealth:selectedAggregate.health,filteredDimensions:{byProvider:selectedAggregate.byProvider,byKey:selectedAggregate.byKey,byModel:selectedAggregate.byModel,bySource:selectedAggregate.bySource,byPage:selectedAggregate.byPage,recent:selectedAggregate.recent},analytics:buildAnalytics(records,filters)};if(!hasFilter)statsCache={expiresAt:nowMs+1000,payload};return sendJson(res,200,payload);}catch(e){return sendJson(res,400,{error:e.message});}}
   if(req.method==='GET'&&url.pathname==='/api/export.jsonl'){const content=fs.existsSync(LOG_FILE)?fs.readFileSync(LOG_FILE):'';res.writeHead(200,{'content-type':'application/x-ndjson; charset=utf-8','content-disposition':'attachment; filename="token-usage.jsonl"'});return res.end(content);}
   if(req.method==='GET'&&url.pathname==='/api/export.csv'){res.writeHead(200,{'content-type':'text/csv; charset=utf-8','content-disposition':'attachment; filename="token-usage.csv"'});return res.end('\ufeff'+exportCsv(readRecords()));}
   if(req.method==='POST'&&url.pathname==='/api/records/delete'){try{const body=jsonParse((await requestBody(req)).toString(),'删除条件');const filters={from:body.from||'',to:body.to||'',providerId:body.providerId||'',keyFingerprint:body.keyFingerprint||'',model:body.model||'',source:body.source||'',page:body.page||''};if(body.confirm!==true)throw new Error('删除操作需要明确确认');return sendJson(res,200,{ok:true,...deleteMatchingRecords(filters),archiveFile:ARCHIVE_FILE});}catch(e){return sendJson(res,400,{error:e.message});}}
@@ -900,20 +919,32 @@ async function localApi(req,res,url) {
   if(req.method==='POST'&&url.pathname==='/api/control/shutdown'){sendJson(res,200,{ok:true,action:'shutdown',message:'正在排空并关闭'});setTimeout(requestShutdown,250);return;}
   return sendJson(res,404,{error:'本地 API 不存在'});
 }
-// SECTL compatibility (2026-08-12): the SECTL upstream rejects requests carrying
-// `store` or `max_completion_tokens` with 502 "Upstream access forbidden".
-// Normalize only for provider openai2 so other providers keep full fidelity.
+// Upstream compatibility normalization.
+// 1) Provider-specific (2026-08-12, openai2 / SECTL): that upstream rejects requests
+//    carrying `store` or `max_completion_tokens` with 502 "Upstream access forbidden".
+// 2) Generic (2026-08-25): some clients (OpenAI Responses-style, e.g. Proma) emit
+//    message role "developer", which OpenAI-compatible Chat Completions upstreams
+//    reject with 400 unknown variant. Rewrite developer -> system for every provider.
 function normalizeRequestBodyForProvider(body, provider) {
-  if (!provider || provider.id !== 'openai2') return body;
   try {
     const parsed = JSON.parse(body.toString('utf8'));
     if (!parsed || typeof parsed !== 'object') return body;
     let changed = false;
-    if ('store' in parsed) { delete parsed.store; changed = true; }
-    if (parsed.max_completion_tokens !== undefined) {
-      parsed.max_tokens = parsed.max_completion_tokens;
-      delete parsed.max_completion_tokens;
-      changed = true;
+    if (provider && provider.id === 'openai2') {
+      if ('store' in parsed) { delete parsed.store; changed = true; }
+      if (parsed.max_completion_tokens !== undefined) {
+        parsed.max_tokens = parsed.max_completion_tokens;
+        delete parsed.max_completion_tokens;
+        changed = true;
+      }
+    }
+    if (Array.isArray(parsed.messages)) {
+      for (const m of parsed.messages) {
+        if (m && typeof m === 'object' && m.role === 'developer') {
+          m.role = 'system';
+          changed = true;
+        }
+      }
     }
     if (!changed) return body;
     return Buffer.from(JSON.stringify(parsed), 'utf8');
@@ -921,6 +952,13 @@ function normalizeRequestBodyForProvider(body, provider) {
 }
 function proxyRequest(req,res,providerId,upstreamPath,sourceRouteId='') {
   const provider=findProvider(providerId); if(!provider)return sendJson(res,404,{error:'未找到此服务商线路'});
+  // Upstream circuit breaker: when an upstream answers 5xx repeatedly, fail fast
+  // locally with a short retry-after instead of making clients wait seconds per attempt.
+  if(!circuitAllowed(providerId)){
+    const c=upstreamCircuit.get(providerId);
+    const retryAfter=Math.max(1,Math.ceil((c.until-Date.now())/1000));
+    return sendJson(res,503,{error:'上游线路暂时不可用，请稍后重试',detail:'upstream-circuit-open'},{'retry-after':String(retryAfter),'x-circuit':'open','x-circuit-retry-after':String(retryAfter)});
+  }
   const sourceRoute=sourceRouteId?findSourceRoute(sourceRouteId):null; if(sourceRouteId&&!sourceRoute)return sendJson(res,404,{error:'未找到此来源路由'});
   const sourceInfo=detectSource(req.headers,loadConfig().defaultSource,sourceRoute?.name||''),pageInfo=detectPage(req.headers);
   const activeBlock=activeTokenGuardBlock(sourceInfo.name);
@@ -952,7 +990,9 @@ function proxyRequest(req,res,providerId,upstreamPath,sourceRouteId='') {
       const meta=makeMeta(); let responseStarted=false;
       upstreamReq=transport.request({protocol:target.protocol,hostname:target.hostname,port:target.port||undefined,method:req.method,path:target.pathname+target.search,headers},upstreamRes=>{
         responseStarted=true;if(clientGone){upstreamRes.destroy();return;}
-        meta.status=upstreamRes.statusCode||502;res.writeHead(meta.status,{...stripHeaders(upstreamRes.headers),...corsHeaders(req)});
+        meta.status=upstreamRes.statusCode||502;
+        if(meta.status>=502)circuitFail(providerId); else if(meta.status<500)circuitOk(providerId);
+        res.writeHead(meta.status,{...stripHeaders(upstreamRes.headers),...corsHeaders(req)});
         if(isSse(upstreamRes.headers))return relaySse(upstreamRes,res,meta,cleanup);
         const chunks=[];upstreamRes.on('data',c=>{chunks.push(c);if(!res.writableEnded)res.write(c);});
         upstreamRes.on('end',()=>{if(!res.writableEnded)res.end();let data=null;try{data=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{}record(meta,normalizeUsage(data?.usage),data?.usage?'response-json':'response-no-usage');cleanup();});
@@ -963,7 +1003,7 @@ function proxyRequest(req,res,providerId,upstreamPath,sourceRouteId='') {
         if(clientGone)return cleanup();
         const retryable=['GET','HEAD','OPTIONS'].includes(req.method)&&!responseStarted&&attempt===0&&['ECONNRESET','ETIMEDOUT','EPIPE'].some(code=>e.message.includes(code));
         if(retryable){console.error(`[proxy] ${provider.id} 连接失败，安全重试 2/2: ${e.message}`);return send(1);}
-        meta.status=502;if(!res.headersSent)sendJson(res,502,{error:'上游请求失败',detail:e.message});else if(!res.writableEnded)res.end();record(meta,null,'upstream-connect-error');cleanup();
+        meta.status=502;if(!res.headersSent)sendJson(res,502,{error:'上游请求失败',detail:e.message});else if(!res.writableEnded)res.end();record(meta,null,'upstream-connect-error');circuitFail(providerId);cleanup();
       });
       if(body.length)upstreamReq.write(body);upstreamReq.end();
     };
@@ -974,6 +1014,23 @@ function relaySse(upstream,res,meta,cleanup=()=>{}){let buffer='',usage=null;con
 function corsHeaders(req){const origin=String(req.headers.origin||'');return origin?{'access-control-allow-origin':origin,'access-control-allow-credentials':'true','access-control-allow-methods':'GET,POST,PUT,DELETE,OPTIONS','access-control-allow-headers':'Authorization, Content-Type, X-API-Key, X-Token-Ledger-Source, X-Token-Ledger-Page, X-Client-Name, X-App-Name','access-control-expose-headers':'content-type, retry-after, x-token-guard','vary':'Origin'}:{}}
 function sendProxyHealth(res, req, providerId, routeId='') { const provider=findProvider(providerId); if(!provider)return sendJson(res,404,{error:'未找到此服务商线路'}); return sendJson(res,200,{object:'health',status:'ok',service:'token-usage-proxy',provider:{id:provider.id,name:provider.name},routeId:routeId||undefined},{...corsHeaders(req)}); }
 function normalizeUpstreamPath(method,upstreamPath,search){let p=upstreamPath;if(method==='POST'&&(p==='/v1'||p==='/v1/'))p='/v1/chat/completions';return p+(search||'');}
+// --- Upstream circuit breaker (in-memory; resets on worker restart) ---
+const CIRCUIT_WINDOW_MS=30000, CIRCUIT_FAIL_THRESHOLD=5, CIRCUIT_BREAK_MS=20000;
+const upstreamCircuit = new Map();
+function circuitAllowed(providerId) {
+  const c=upstreamCircuit.get(providerId);
+  if(!c||!c.until) return true;
+  if(Date.now()>=c.until){upstreamCircuit.delete(providerId); return true;}
+  return false;
+}
+function circuitFail(providerId) {
+  const now=Date.now(); let c=upstreamCircuit.get(providerId);
+  if(!c||now-c.firstAt>CIRCUIT_WINDOW_MS){c={firstAt:now,fails:0,until:0};}
+  c.fails++;
+  if(c.fails>=CIRCUIT_FAIL_THRESHOLD&&!c.until){c.until=now+CIRCUIT_BREAK_MS;console.warn(`[circuit] ${providerId} 连续 ${c.fails} 次上游故障，熔断 ${CIRCUIT_BREAK_MS/1000}s`);}
+  upstreamCircuit.set(providerId,c);
+}
+function circuitOk(providerId) { if(upstreamCircuit.has(providerId)) upstreamCircuit.delete(providerId); }
 let serverRef=null;
 function requestSmoothReload(){
   if(cluster.isPrimary){ primaryReload(); return; }
@@ -1026,7 +1083,7 @@ function primaryShutdown(){
 }
 function primaryStart(){
   controlStatus.mode='supervised';
-  loadConfig(); loadBalanceCache(); loadTokenGuardState(); synchronizeArchiveFromUsage();
+  loadConfig(); loadBalanceCache(); loadTokenGuardState(); synchronizeArchiveFromUsage(); repairCorruptedDimensions();
   try{ fs.writeFileSync(PID_FILE,String(process.pid),'utf8'); }catch(e){ console.error('[supervisor]',e.message); }
   const worker=primaryFork(0);
   expectedWorkerExits.add(worker.id);
@@ -1047,7 +1104,7 @@ function primaryStart(){
   console.log(`[supervisor] 主进程 ${process.pid} 已就绪（平滑重载模式）`);
 }
 function workerStart(){
-  loadConfig();loadBalanceCache();loadTokenGuardState();synchronizeArchiveFromUsage();
+  loadConfig();loadBalanceCache();loadTokenGuardState();synchronizeArchiveFromUsage();repairCorruptedDimensions();
   const server=http.createServer(serverHandler);
   serverRef=server;
   server.listen(PORT,HOST,()=>{
