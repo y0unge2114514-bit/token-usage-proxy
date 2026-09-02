@@ -408,7 +408,7 @@ function saveConfig(config) {
   try { fs.writeFileSync(CONFIG_FILE, data, {mode:0o600}); try { fs.unlinkSync(temp); } catch {} return; }
   catch (e) { throw lastErr || e; }
 }
-function publicProvider(p) { return { id:p.id, name:p.name, upstreamBaseUrl:p.upstreamBaseUrl, hasDefaultKey:Boolean(p.defaultKeyEncrypted), hasSession:Boolean(p.sessionEncrypted), createdAt:p.createdAt, updatedAt:p.updatedAt, localBaseUrl:`http://${HOST}:${PORT}/proxy/${p.id}/v1` }; }
+function publicProvider(p) { return { id:p.id, name:p.name, upstreamBaseUrl:p.upstreamBaseUrl, stripV1Prefix:Boolean(p.stripV1Prefix), hasDefaultKey:Boolean(p.defaultKeyEncrypted), hasSession:Boolean(p.sessionEncrypted), createdAt:p.createdAt, updatedAt:p.updatedAt, localBaseUrl:`http://${HOST}:${PORT}/proxy/${p.id}/v1` }; }
 function providers() { return loadConfig().providers; }
 function findProvider(providerId) { return providers().find(p=>p.id===providerId) || null; }
 function sourceRoutes() { return loadConfig().sourceRoutes || []; }
@@ -888,8 +888,8 @@ function exportCsv(records){const cols=['at','providerId','providerName','keyFin
 async function handleProviders(req,res,url) {
   const route=url.pathname.match(/^\/api\/providers(?:\/([a-zA-Z0-9_-]+))?$/); const providerId=route?.[1];
   if(req.method==='GET'&&!providerId)return sendJson(res,200,{providers:providers().map(publicProvider)});
-  if(req.method==='POST'&&!providerId){try{const body=jsonParse((await requestBody(req)).toString(),'服务商配置');const config=loadConfig();const provider={id:cleanName(body.id,'线路 ID',48).toLowerCase(),name:cleanName(body.name,'显示名'),upstreamBaseUrl:safeUrl(body.upstreamBaseUrl),defaultKeyEncrypted:body.defaultKey?encryptSecret(cleanName(body.defaultKey,'API Key',1000)):null,sessionEncrypted:body.session?encryptSecret(cleanName(body.session,'登录会话',10000)):null,createdAt:now(),updatedAt:now()};if(!id(provider.id))throw new Error('线路 ID 只能使用字母、数字、- 或 _，且必须以字母/数字开头');if(config.providers.some(p=>p.id===provider.id))throw new Error('线路 ID 已存在');config.providers.push(provider);saveConfig(config);return sendJson(res,201,{provider:publicProvider(provider)});}catch(e){return sendJson(res,400,{error:e.message});}}
-  if(req.method==='PUT'&&providerId){try{const body=jsonParse((await requestBody(req)).toString(),'服务商配置');const config=loadConfig();const p=config.providers.find(x=>x.id===providerId);if(!p)return sendJson(res,404,{error:'线路不存在'});if(body.name!==undefined)p.name=cleanName(body.name,'显示名');if(body.upstreamBaseUrl!==undefined)p.upstreamBaseUrl=safeUrl(body.upstreamBaseUrl);if(body.defaultKey!==undefined)p.defaultKeyEncrypted=body.defaultKey?encryptSecret(cleanName(body.defaultKey,'API Key',1000)):null;if(body.session!==undefined)p.sessionEncrypted=body.session?encryptSecret(cleanName(body.session,'登录会话',10000)):null;p.updatedAt=now();saveConfig(config);return sendJson(res,200,{provider:publicProvider(p)});}catch(e){return sendJson(res,400,{error:e.message});}}
+  if(req.method==='POST'&&!providerId){try{const body=jsonParse((await requestBody(req)).toString(),'服务商配置');const config=loadConfig();const provider={id:cleanName(body.id,'线路 ID',48).toLowerCase(),name:cleanName(body.name,'显示名'),upstreamBaseUrl:safeUrl(body.upstreamBaseUrl),stripV1Prefix:Boolean(body.stripV1Prefix),defaultKeyEncrypted:body.defaultKey?encryptSecret(cleanName(body.defaultKey,'API Key',1000)):null,sessionEncrypted:body.session?encryptSecret(cleanName(body.session,'登录会话',10000)):null,createdAt:now(),updatedAt:now()};if(!id(provider.id))throw new Error('线路 ID 只能使用字母、数字、- 或 _，且必须以字母/数字开头');if(config.providers.some(p=>p.id===provider.id))throw new Error('线路 ID 已存在');config.providers.push(provider);saveConfig(config);return sendJson(res,201,{provider:publicProvider(provider)});}catch(e){return sendJson(res,400,{error:e.message});}}
+  if(req.method==='PUT'&&providerId){try{const body=jsonParse((await requestBody(req)).toString(),'服务商配置');const config=loadConfig();const p=config.providers.find(x=>x.id===providerId);if(!p)return sendJson(res,404,{error:'线路不存在'});if(body.name!==undefined)p.name=cleanName(body.name,'显示名');if(body.upstreamBaseUrl!==undefined)p.upstreamBaseUrl=safeUrl(body.upstreamBaseUrl);if(body.stripV1Prefix!==undefined)p.stripV1Prefix=Boolean(body.stripV1Prefix);if(body.defaultKey!==undefined)p.defaultKeyEncrypted=body.defaultKey?encryptSecret(cleanName(body.defaultKey,'API Key',1000)):null;if(body.session!==undefined)p.sessionEncrypted=body.session?encryptSecret(cleanName(body.session,'登录会话',10000)):null;p.updatedAt=now();saveConfig(config);return sendJson(res,200,{provider:publicProvider(p)});}catch(e){return sendJson(res,400,{error:e.message});}}
   if(req.method==='DELETE'&&providerId){const config=loadConfig();const index=config.providers.findIndex(p=>p.id===providerId);if(index<0)return sendJson(res,404,{error:'线路不存在'});if(config.providers.length===1)return sendJson(res,400,{error:'至少保留一条线路'});config.providers.splice(index,1);saveConfig(config);return sendJson(res,200,{ok:true});}
   sendJson(res,405,{error:'不支持的服务商管理方法'});
 }
@@ -970,8 +970,12 @@ function proxyRequest(req,res,providerId,upstreamPath,sourceRouteId='') {
       if(alert)return sendTokenGuardBlocked(req,res,{source:sourceInfo.name,message:alert.message,reason:alert.reason,blockedUntil:alert.blockedUntil});
     }
     const body=normalizeRequestBodyForProvider(rawBody,provider);
-    let target;try{target=new URL(provider.upstreamBaseUrl+upstreamPath);}catch{return sendJson(res,500,{error:'服务商上游地址无效'});}
-    const incomingAuth=req.headers.authorization||req.headers['x-api-key']||null; let authValue=incomingAuth;
+    // Providers whose upstream path does NOT start with /v1 (e.g. Zhipu GLM uses
+    // /api/paas/v4/chat/completions) set stripV1Prefix so the client-side /v1
+    // prefix is removed before joining with the upstream base URL.
+    const upstreamPathEffective = provider.stripV1Prefix ? (upstreamPath.replace(/^\/v1(?=\/|$)/, '') || '/') : upstreamPath;
+    let target;try{target=new URL(provider.upstreamBaseUrl+upstreamPathEffective);}catch{return sendJson(res,500,{error:'服务商上游地址无效'});}
+    const incomingAuth=req.headers.authorization||req.headers['x-api-key']||null; let authValue=(incomingAuth==='Bearer astrbot-local')?null:incomingAuth; // AstrBot local bridge: internal marker replaced by default key
     if(!authValue&&provider.defaultKeyEncrypted){try{authValue='Bearer '+decryptSecret(provider.defaultKeyEncrypted);}catch(e){return sendJson(res,503,{error:e.message});}}
     const headers=stripHeaders(req.headers);headers.host=target.host;
     // SECTL upstream blocks requests whose User-Agent looks like the official OpenAI SDK
