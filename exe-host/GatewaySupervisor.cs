@@ -55,6 +55,14 @@ internal sealed class GatewaySupervisor : IDisposable
         _node?.Dispose();
         var data = Path.Combine(_projectRoot, "data");
         var archive = Path.Combine(Directory.GetParent(_projectRoot)?.FullName ?? _projectRoot, "Token用量历史保险库.jsonl");
+        // Prefer the project-root sources over the embedded runtime copies so code
+        // edits take effect on the next gateway start without republishing the EXE.
+        // The runtime copies are only a fallback (e.g. project folder moved/removed).
+        var projectServerJs = Path.Combine(_projectRoot, "server.js");
+        var projectDashboard = Path.Combine(_projectRoot, "dashboard.html");
+        var serverJs = File.Exists(projectServerJs) ? projectServerJs : _runtime.ServerJs;
+        var dashboardHtml = File.Exists(projectDashboard) ? projectDashboard : _runtime.DashboardHtml;
+        AppLog.Write($"gateway start source: {(ReferenceEquals(serverJs, projectServerJs) ? "project-root" : "embedded-runtime")} ({serverJs})");
         var startInfo = new ProcessStartInfo
         {
             FileName = _runtime.NodeExe,
@@ -63,12 +71,12 @@ internal sealed class GatewaySupervisor : IDisposable
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            Arguments = Quote(_runtime.ServerJs)
+            Arguments = Quote(serverJs)
         };
         startInfo.Environment["TOKEN_USAGE_DATA_DIR"] = data;
         startInfo.Environment["TOKEN_USAGE_PROJECT_ROOT"] = _projectRoot;
         startInfo.Environment["TOKEN_USAGE_ARCHIVE_FILE"] = archive;
-        startInfo.Environment["TOKEN_USAGE_DASHBOARD"] = _runtime.DashboardHtml;
+        startInfo.Environment["TOKEN_USAGE_DASHBOARD"] = dashboardHtml;
         _node = Process.Start(startInfo) ?? throw new InvalidOperationException("无法启动网关 Node 进程");
         _node.OutputDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) Debug.WriteLine(e.Data); };
         _node.ErrorDataReceived += (_, e) => { if (!string.IsNullOrEmpty(e.Data)) Debug.WriteLine(e.Data); };
