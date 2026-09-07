@@ -120,6 +120,37 @@ Open <http://127.0.0.1:8787/>. Configure providers in the dashboard. Never commi
 
 See the Chinese section above for data-directory overrides, Windows App publishing, and security guidance.
 
+## 5. 多设备局域网同步（离线合并、互为备份）
+
+网关默认只监听本机；如需把局域网内多台设备的用量汇总到一台“中央网关”，使用内置同步机制（默认关闭）：
+
+```text
+笔电（离线使用）──上报→ 中央网关(本机) ──下发→ 笔电（互为备份）
+   127.0.0.1:8787        8788 同步端口        sync-archive.jsonl
+```
+
+### 开启步骤（中央）
+1. 打开仪表盘 → 设备管理 / 同步设置（或 App 托盘“同步配置”，或访问 `http://127.0.0.1:8787/#sync`）；
+2. 勾选“开启同步接收（本机作为中央）”→ 保存（默认监听 `0.0.0.0:8788`，仅统计记录；不提供代理/控制接口）；
+3. “新增设备” → 生成设备编号与一次性令牌；把令牌复制到对应设备的配置。
+
+### 开启步骤（设备侧）
+1. 设备上的网关打开 设备管理 / 同步设置；
+2. 填写：上报目标地址（如 `http://192.168.1.2:8788`）、本机令牌（中央生成）、本机设备名、上报间隔；
+3. 保存即自动双向同步：本地记录先写本机 `usage.jsonl`，后台批量上报；中央新记录也会拉取保存到本机 `sync-archive.jsonl`。断线时记录转入本地队列（`sync-outbox.jsonl`），网络恢复后自动补传，不影响本机使用。
+
+### 数据与安全
+- 同步内容：仅统计元数据（时间、线路、模型、来源、时长、状态、Token/缓存）＋设备标识；**不含** API Key、Prompt、会话；
+- 设备身份：令牌中央哈希存储，请求体中的设备编号不可伪造（以令牌反查为准）；
+- 去重：每条记录带全局唯一 `recordId`，重复上报自动去重（离线重传/并发安全）；
+- 控制面隔离：8788 端口只提供 `/api/sync/*`；`/proxy/*`、`/route/*`、`/api/control/*`、`/api/providers` 等一律 404——局域网设备**不能**通过同步端口发起代理请求；
+- 常已知限制：传输为明文 HTTP，仅限可信局域网；请勿跨 VLAN / 公网使用。
+
+### macOS 兼容说明
+- 网关核心（server.js）可在 macOS 运行：密钥存储按平台自动适配（Windows=DPAPI；macOS=Keychain；其他平台=本机文件 0600，会明确警告）；
+- Windows 通知、WPF App（EXE）为 Windows 专属；macOS 使用 `node server.js` + 浏览器仪表盘；
+- 鸿蒙/Android 可作为仪表盘查看端（浏览器打开），其自身统计上报暂不在一期范围。
+
 ## License
 
 This project is released under the [MIT License](LICENSE).

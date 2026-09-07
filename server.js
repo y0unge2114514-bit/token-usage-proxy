@@ -62,6 +62,102 @@ const PID_FILE = path.join(DATA_DIR, 'token-usage-center.pid');
 const BALANCE_CACHE_FILE = path.join(DATA_DIR, 'balance-cache.json');
 const TOKEN_GUARD_FILE = path.join(DATA_DIR, 'token-guard.json');
 const DASHBOARD_FILE = path.resolve(process.env.TOKEN_USAGE_DASHBOARD || path.join(ROOT, 'dashboard.html'));
+// --- LAN sync (multi-device statistics; OFF by default; 8787 is never exposed) ---
+const SYNC_DEFAULT = Object.freeze({ listen:false, host:'0.0.0.0', port:8788, targetUrl:'', token:'', deviceName:'', intervalSeconds:30, batchSize:500, retrySeconds:60, maxQueuedRecords:100000 });
+const SYNC_STATE_FILE = path.join(DATA_DIR, 'sync-state.json');
+const SYNC_OUTBOX_FILE = path.join(DATA_DIR, 'sync-outbox.jsonl');
+const SYNC_ARCHIVE_FILE = path.join(DATA_DIR, 'sync-archive.jsonl');
+const SYNC_BATCH_LIMIT = 5000;
+const SYNC_PULL_LIMIT = 2000;
+const SYNC_RATE_LIMIT_PER_MIN = 60;
+const SYNC_DEDUP_WINDOW = 1000000;
+function syncConfig(config = loadConfig()) {
+  const raw = (config && config.sync) || {};
+  const num = (v, d, min, max) => { const n = Number(v); return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : d; };
+  return {
+    listen: Boolean(raw.listen),
+    host: typeof raw.host === 'string' && /^[0-9a-fA-F:.]+$|127\.0\.0\.1|0\.0\.0\.0/.test(raw.host) && raw.host ? raw.host : SYNC_DEFAULT.host,
+    port: num(raw.port, SYNC_DEFAULT.port, 1, 65535),
+    targetUrl: String(raw.targetUrl || ''),
+    token: String(raw.token || ''),
+    deviceName: String(raw.deviceName || '').slice(0, 64),
+    intervalSeconds: num(raw.intervalSeconds, SYNC_DEFAULT.intervalSeconds, 5, 86400),
+    batchSize: num(raw.batchSize, SYNC_DEFAULT.batchSize, 1, SYNC_BATCH_LIMIT),
+    retrySeconds: num(raw.retrySeconds, SYNC_DEFAULT.retrySeconds, 5, 86400),
+    maxQueuedRecords: num(raw.maxQueuedRecords, SYNC_DEFAULT.maxQueuedRecords, 1000, 2000000)
+  };
+}
+function publicSyncConfig(config = loadConfig()) {
+  const s = syncConfig(config);
+  return { listen:s.listen, host:s.host, port:s.port, targetUrl:s.targetUrl, tokenSet:Boolean(s.token), deviceName:s.deviceName, intervalSeconds:s.intervalSeconds, batchSize:s.batchSize, retrySeconds:s.retrySeconds, maxQueuedRecords:s.maxQueuedRecords };
+}
+function saveSyncConfig(patch) {
+  const config = loadConfig();
+  const next = { ...syncConfig(config), ...patch };
+  if (patch.port !== undefined) next.port = Number(patch.port) || SYNC_DEFAULT.port;
+  next.intervalSeconds = Number(next.intervalSeconds) || SYNC_DEFAULT.intervalSeconds;
+  next.batchSize = Number(next.batchSize) || SYNC_DEFAULT.batchSize;
+  next.retrySeconds = Number(next.retrySeconds) || SYNC_DEFAULT.retrySeconds;
+  next.maxQueuedRecords = Number(next.maxQueuedRecords) || SYNC_DEFAULT.maxQueuedRecords;
+  config.sync = next;
+  saveConfig(config);
+  return publicSyncConfig(config);
+}
+function devices(config = loadConfig()) { if (!Array.isArray(config.devices)) config.devices = []; return config.devices; }
+function findDeviceById(config, deviceId) { return devices(config).find(d => d.id === deviceId) || null; }
+function deviceTokenHash(token) { return crypto.createHash('sha256').update(String(token)).digest('hex'); }
+function timingSafeEqualStr(a, b) {
+  const ba = Buffer.from(String(a)); const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+function allocateDeviceToken() { return crypto.randomBytes(32).toString('base64url'); }
+function createDevice(name) {
+  const config = loadConfig();
+  const list = devices(config);
+  const maxId = list.reduce((m, d) => Math.max(m, Number(d.id) || 0), 0);
+  const id = String(maxId + 1);
+  const token = allocateDeviceToken();
+  const entry = { id, name: cleanName(name, '设备名称', 64), syncTokenHash: deviceTokenHash(token), createdAt: now(), updatedAt: now(), lastSeenAt: null };
+  list.push(entry);
+  config.devices = list;
+  saveConfig(config);
+  return { device: { id: entry.id, name: entry.name, createdAt: entry.createdAt, updatedAt: entry.updatedAt, lastSeenAt: entry.lastSeenAt }, token };
+}
+function updateDevice(deviceId, patch) {
+  const config = loadConfig();
+  const device = findDeviceById(config, deviceId);
+  if (!device) return null;
+  if (patch.name !== undefined) device.name = cleanName(patch.name, '设备名称', 64);
+  if (patch.rotateToken === true) {
+    const token = allocateDeviceToken();
+    device.syncTokenHash = deviceTokenHash(token);
+    device.updatedAt = now();
+    saveConfig(config);
+    return { device: device, token };
+  }
+  device.updatedAt = now();
+  saveConfig(config);
+  return { device, token: null };
+}
+function deleteDevice(deviceId) {
+  const config = loadConfig();
+  const list = devices(config);
+  const index = list.findIndex(d => d.id === deviceId);
+  if (index < 0) return false;
+  list.splice(index, 1);
+  config.devices = list;
+  saveConfig(config);
+  return true;
+}
+function publicDevice(d) { return { id: d.id, name: d.name, createdAt: d.createdAt, updatedAt: d.updatedAt, lastSeenAt: d.lastSeenAt || null }; }
+// Device identity resolution: token -> device (never trusts a claimed deviceId from the body).
+function deviceFromSyncToken(token) {
+  if (!token) return null;
+  const hash = deviceTokenHash(token);
+  for (const d of devices()) if (timingSafeEqualStr(d.syncTokenHash, hash)) return d;
+  return null;
+}
 let logWriteQueue = Promise.resolve();
 let tokenGuardLoaded = false;
 let tokenGuardAlerts = [];
@@ -361,17 +457,58 @@ function publicBalanceSnapshot(snap) { return { generatedAt: new Date(snap.gener
 let statsCache = { expiresAt: 0, payload: null };
 function requestBody(req, max = runtimeSettingBytes('requestBodyLimitMb')) { return new Promise((resolve,reject) => { const chunks=[]; let size=0, settled=false, tooLarge=false; const fail=(error)=>{if(!settled){settled=true;reject(error);}}; req.on('data',c=>{if(tooLarge)return; size+=c.length; if(size>max) { tooLarge=true; req.resume(); fail(Object.assign(new Error(`请求体超过 ${Math.floor(max/1024/1024)}MB 限制`),{statusCode:413,code:'REQUEST_BODY_TOO_LARGE'})); } else chunks.push(c);}); req.on('end',()=>{if(!settled){settled=true;resolve(Buffer.concat(chunks));}}); req.on('error',fail); }); }
 
-// --- Windows DPAPI: no plaintext default API key is written to config.json. ---
+// --- Secret storage adapter (cross-platform). v1 = Windows DPAPI (legacy format,
+// still used on win32). v2 = tagged JSON: {v:2, store:'keychain'|'plain', ...}.
+// On non-win32, v1 DPAPI ciphertext cannot be decrypted (different machine/user) -
+// we fail loudly instead of silently downgrading to plaintext.
 const DPAPI_PROTECT = "Add-Type -AssemblyName System.Security;$s=[Console]::In.ReadToEnd();$b=[Text.Encoding]::UTF8.GetBytes($s);$p=[Security.Cryptography.ProtectedData]::Protect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);[Convert]::ToBase64String($p)";
 const DPAPI_UNPROTECT = "Add-Type -AssemblyName System.Security;$s=[Console]::In.ReadToEnd();$b=[Convert]::FromBase64String($s);$p=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);[Text.Encoding]::UTF8.GetString($p)";
+const KEYCHAIN_SERVICE = 'token-usage-proxy';
 function runPowerShell(script, input) {
   const exe = process.env.POWERSHELL_EXE || 'powershell.exe';
   const result = spawnSync(exe, ['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',script], { input, encoding:'utf8', windowsHide:true, timeout:15000 });
   if (result.error || result.status !== 0) throw new Error('Windows DPAPI不可用；为避免明文保存，默认 API Key 未保存。');
   return String(result.stdout || '').trim();
 }
-function encryptSecret(secret) { if (!secret) return null; return runPowerShell(DPAPI_PROTECT, secret); }
-function decryptSecret(cipher) { if (!cipher) return null; return runPowerShell(DPAPI_UNPROTECT, cipher); }
+function runSecurity(args) {
+  const result = spawnSync('/usr/bin/security', args, { encoding:'utf8', timeout:15000 });
+  if (result.error || result.status !== 0) throw new Error('macOS Keychain 不可用（security CLI）：' + String(result.stderr || '') + (result.error ? result.error.message : ''));
+  return String(result.stdout || '');
+}
+function keychainSave(secret) {
+  // -U overwrites; account is a fixed default so a single gateway key per user.
+  runSecurity(['add-generic-password','-a','default','-s',KEYCHAIN_SERVICE,'-w',String(secret),'-U']);
+  return JSON.stringify({ v:2, store:'keychain', account:'default', service:KEYCHAIN_SERVICE });
+}
+function keychainLoad(cipher) {
+  try { return runSecurity(['find-generic-password','-a','default','-s',KEYCHAIN_SERVICE,'-w']).replace(/\r?\n$/, ''); }
+  catch (e) { throw new Error('macOS Keychain 读取失败，请重新保存 API Key：' + e.message); }
+}
+function encryptSecret(secret) {
+  if (!secret) return null;
+  if (process.platform === 'darwin') return keychainSave(secret);
+  if (process.platform !== 'win32') {
+    // Linux/other: best-effort local file 0600 (config.json is already 0600), explicit label.
+    console.warn('[secret-store] 非 Windows/macOS 平台：密钥将以可读格式保存在本机配置文件中（0o600），请自行评估风险。');
+    return JSON.stringify({ v:2, store:'plain', data: Buffer.from(String(secret),'utf8').toString('base64') });
+  }
+  return runPowerShell(DPAPI_PROTECT, secret);
+}
+function decryptSecret(cipher) {
+  if (!cipher) return null;
+  if (String(cipher).startsWith('{')) {
+    let parsed = null; try { parsed = JSON.parse(cipher); } catch {}
+    if (parsed && parsed.v === 2) {
+      if (parsed.store === 'keychain') return keychainLoad(cipher);
+      if (parsed.store === 'plain') return Buffer.from(String(parsed.data || ''),'base64').toString('utf8');
+      throw new Error('未知的密钥存储格式：' + cipher.slice(0, 40));
+    }
+  }
+  if (process.platform !== 'win32') {
+    throw new Error('检测到 Windows DPAPI 密文（v1），仅能在原电脑/用户下解密；请在当前平台重新保存 API Key。');
+  }
+  return runPowerShell(DPAPI_UNPROTECT, cipher);
+}
 
 function initialConfig() { return { version: 6, defaultSource: '', runtimeSettings:{...DEFAULT_RUNTIME_SETTINGS}, sourceRoutes: [], providers: [{ id:'deepseek', name:'DeepSeek 官方', upstreamBaseUrl:'https://api.deepseek.com', defaultKeyEncrypted:null, createdAt:now(), updatedAt:now() }] }; }
 // Config is re-read from disk only when the file changes; this avoids repeated
@@ -711,6 +848,87 @@ function synchronizeArchiveFromUsage() {
   appendArchiveLines(missing);
   return missing.length;
 }
+// --- Sync core state: globalSeq (central), dedup window, outbox (sender side) ---
+let syncSeq = 0;
+const syncSeen = new Set(); // recordId -> true (central dedup + local archive dedup)
+let syncState = { cursor: 0, lastSyncAt: null, lastError: null };
+function syncSeqNext() { return ++syncSeq; }
+function loadSyncState() {
+  try { if (fs.existsSync(SYNC_STATE_FILE)) syncState = { cursor:0, lastSyncAt:null, lastError:null, ...JSON.parse(fs.readFileSync(SYNC_STATE_FILE,'utf8')) }; } catch (e) { console.error('[sync state]', e.message); }
+}
+function saveSyncState() {
+  try { fs.writeFileSync(SYNC_STATE_FILE, JSON.stringify(syncState, null, 2), { encoding:'utf8', mode:0o600 }); } catch (e) { console.error('[sync state]', e.message); }
+}
+function loadSyncIndex() {
+  // Rebuild globalSeq counter and recordId window from existing logs (bounded).
+  for (const line of rawRecordLines(LOG_FILE)) {
+    try { const r = JSON.parse(line); if (Number(r.globalSeq) > syncSeq) syncSeq = Number(r.globalSeq); if (r.recordId) syncSeen.add(r.recordId); } catch {}
+  }
+  for (const line of rawRecordLines(SYNC_ARCHIVE_FILE)) {
+    try { const r = JSON.parse(line); if (r.recordId) syncSeen.add(r.recordId); } catch {}
+  }
+  // Bound the in-memory window to keep memory sane.
+  if (syncSeen.size > SYNC_DEDUP_WINDOW) {
+    const keep = Array.from(syncSeen).slice(-SYNC_DEDUP_WINDOW);
+    syncSeen.clear(); for (const id of keep) syncSeen.add(id);
+  }
+}
+function outboxLineCount() {
+  try { let n = 0; const fd = fs.openSync(SYNC_OUTBOX_FILE, 'r'); const buf = Buffer.alloc(1024*1024); let pos = 0; let read;
+    while ((read = fs.readSync(fd, buf, 0, buf.length, pos)) > 0) { for (let i = 0; i < read; i++) if (buf[i] === 0x0A) n++; pos += read; }
+    fs.closeSync(fd); return n;
+  } catch { return 0; }
+}
+function syncOutboxAppend(entry) {
+  // Only the sender instance (targetUrl configured) queues records for upload.
+  const cfg = syncConfig();
+  if (!cfg.targetUrl || !cfg.token) return;
+  try {
+    fs.appendFileSync(SYNC_OUTBOX_FILE, JSON.stringify(entry) + '\n', { encoding:'utf8', mode:0o600 });
+    const n = outboxLineCount();
+    if (n > cfg.maxQueuedRecords) {
+      const lines = fs.readFileSync(SYNC_OUTBOX_FILE,'utf8').split(/\r?\n/).filter(Boolean);
+      const trimmed = lines.slice(lines.length - cfg.maxQueuedRecords);
+      fs.writeFileSync(SYNC_OUTBOX_FILE, (trimmed.length ? trimmed.join('\n') + '\n' : ''), { encoding:'utf8', mode:0o600 });
+      console.warn(`[sync] outbox 超限，丢弃最旧 ${lines.length - trimmed.length} 条`);
+    }
+  } catch (e) { console.error('[sync outbox]', e.message); }
+}
+/** Minimal record shape accepted from a device (nothing sensitive). */
+function sanitizeSyncRecord(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.recordId !== 'string' || !/^[0-9a-f-]{8,64}$/i.test(raw.recordId)) return null;
+  const entry = {
+    at: typeof raw.at === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(raw.at) ? raw.at : now(),
+    recordId: raw.recordId,
+    providerId: typeof raw.providerId === 'string' ? raw.providerId.slice(0,120) : '(未知线路)',
+    providerName: typeof raw.providerName === 'string' ? raw.providerName.slice(0,120) : '',
+    source: typeof raw.source === 'string' ? raw.source.slice(0,120) : '未标记应用',
+    model: typeof raw.model === 'string' ? raw.model.slice(0,180) : null,
+    status: Number(raw.status) || 0,
+    durationMs: Number(raw.durationMs) || 0,
+    requestBodyBytes: Number(raw.requestBodyBytes) || 0,
+    method: typeof raw.method === 'string' ? raw.method.slice(0,12) : 'POST',
+    path: typeof raw.path === 'string' ? raw.path.slice(0,200) : '',
+    sourceType: typeof raw.sourceType === 'string' ? raw.sourceType.slice(0,40) : 'synced',
+    sourceMode: typeof raw.sourceMode === 'string' ? raw.sourceMode.slice(0,20) : 'synced',
+    page: null, pageMode: null,
+    deviceId: null, deviceName: null,
+    usage: null
+  };
+  const u = raw.usage;
+  if (u && typeof u === 'object') {
+    const inputTokens = Number(u.inputTokens ?? u.prompt_tokens ?? 0);
+    const outputTokens = Number(u.outputTokens ?? u.completion_tokens ?? 0);
+    const totalTokens = Number(u.totalTokens ?? u.total_tokens ?? (inputTokens + outputTokens));
+    const cacheHitTokens = Number(u.cacheHitTokens ?? u.prompt_cache_hit_tokens ?? u.cache_read_input_tokens ?? 0);
+    const cacheMissTokens = Number(u.cacheMissTokens ?? u.prompt_cache_miss_tokens ?? u.cache_creation_input_tokens ?? Math.max(0, inputTokens - cacheHitTokens));
+    if (totalTokens > 0 || inputTokens > 0 || outputTokens > 0) {
+      entry.usage = { inputTokens, outputTokens, totalTokens, cacheHitTokens, cacheMissTokens };
+    }
+  }
+  return entry;
+}
 function appendRecord(record) {
   const line = JSON.stringify(record)+'\n';
   logWriteQueue = logWriteQueue.then(async()=>{
@@ -718,6 +936,7 @@ function appendRecord(record) {
     catch(e) { console.error('[usage log]',e.message); return; }
     try { await fs.promises.appendFile(ARCHIVE_FILE,line,{encoding:'utf8',mode:0o600}); }
     catch(e) { console.error('[root archive]',e.message); }
+    try { syncOutboxAppend(record); } catch(e) { console.error('[sync outbox append]',e.message); }
   }).catch(e=>console.error('[usage queue]',e.message));
 }
 // Parse-heavy callers (e.g. /api/stats polled by the monitor every few seconds)
@@ -736,7 +955,8 @@ function writeRecords(records) {
   fs.writeFileSync(temp,content,{encoding:'utf8',mode:0o600}); fs.renameSync(temp,LOG_FILE);
 }
 function record(meta, usage, source) {
-  const entry={at:now(),providerId:meta.provider.id,providerName:meta.provider.name,keyFingerprint:meta.keyFingerprint,source:meta.source,sourceMode:meta.sourceMode,page:meta.page,pageMode:meta.pageMode,model:meta.model,method:meta.method,path:meta.path,status:meta.status,durationMs:Date.now()-meta.startedAt,requestBodyBytes:Number(meta.requestBodyBytes)||0,sourceType:source,usage};
+  const entry={at:now(),recordId:meta.recordId||crypto.randomUUID(),providerId:meta.provider.id,providerName:meta.provider.name,keyFingerprint:meta.keyFingerprint,source:meta.source,sourceMode:meta.sourceMode,page:meta.page,pageMode:meta.pageMode,model:meta.model,method:meta.method,path:meta.path,status:meta.status,durationMs:Date.now()-meta.startedAt,requestBodyBytes:Number(meta.requestBodyBytes)||0,sourceType:source,usage};
+  entry.globalSeq = syncSeqNext();
   appendRecord(entry);
   applyTokenGuardUsage(meta.source, meta.guardEventId, usage);
   return entry;
@@ -829,6 +1049,10 @@ function filterRecords(records, filters = {}) {
   const { from, to } = dateRange(filters);
   const matches = (field, actual, wanted) => !wanted || wanted === 'all' || displayFieldValue(field,actual) === wanted;
   return records.filter(record => {
+    if (filters.deviceId) {
+      const actualDevice = record.deviceId || 'local';
+      if (filters.deviceId !== 'all' && actualDevice !== filters.deviceId) return false;
+    }
     const timestamp = new Date(record.at).getTime();
     return Number.isFinite(timestamp) && (from === null || timestamp >= from) && (to === null || timestamp <= to) &&
       matches('providerId',record.providerId, filters.providerId) && matches('keyFingerprint',record.keyFingerprint, filters.keyFingerprint) &&
@@ -865,11 +1089,27 @@ function buildAnalytics(records, filters = {}) {
   };
 }
 function aggregate(records) {
-  const cutoff24=Date.now()-86400000,cutoff7=Date.now()-604800000; const all=makeBucket(),day=makeBucket(),week=makeBucket(),byProvider={},byKey={},byModel={},bySource={},byPage={};
+  const cutoff24=Date.now()-86400000,cutoff7=Date.now()-604800000; const all=makeBucket(),day=makeBucket(),week=makeBucket(),byProvider={},byKey={},byModel={},bySource={},byPage={},byDevice={},byDeviceProvider={};
+  const deviceNames={};
   function dimension(target,key,record){key=key||'(未标记)'; if(!target[key])target[key]=makeBucket();add(target[key],record);}
-  for(const r of records){add(all,r);const t=new Date(r.at).getTime();if(t>=cutoff24)add(day,r);if(t>=cutoff7)add(week,r);dimension(byProvider,displayDimensionValue(r.providerId),r);dimension(byKey,displayDimensionValue(r.keyFingerprint),r);dimension(byModel,displayDimensionValue(r.model),r);dimension(bySource,displayDimensionValue(r.source),r);dimension(byPage,displayPageValue(r.page),r);}
-  for (const group of [byProvider,byKey,byModel,bySource,byPage]) for (const b of Object.values(group)) finalize(b);
-  const result = { all:finalize(all), day:finalize(day), week:finalize(week), byProvider, byKey, byModel, bySource, byPage, recent:records.slice(-150).reverse() };
+  for(const r of records){add(all,r);const t=new Date(r.at).getTime();if(t>=cutoff24)add(day,r);if(t>=cutoff7)add(week,r);dimension(byProvider,displayDimensionValue(r.providerId),r);dimension(byKey,displayDimensionValue(r.keyFingerprint),r);dimension(byModel,displayDimensionValue(r.model),r);dimension(bySource,displayDimensionValue(r.source),r);dimension(byPage,displayPageValue(r.page),r);
+    const dev = r.deviceId || 'local';
+    if (r.deviceName && !deviceNames[dev]) deviceNames[dev] = r.deviceName;
+    dimension(byDevice, dev, r);
+    const dpKey = dev + '\u0001' + (r.providerId || '(未标记)');
+    dimension(byDeviceProvider, dpKey, r);
+  }
+  for (const group of [byProvider,byKey,byModel,bySource,byPage,byDevice,byDeviceProvider]) for (const b of Object.values(group)) finalize(b);
+  const deviceList = Object.entries(byDevice).sort(([a],[b]) => a.localeCompare(b)).map(([dev, bucket]) => {
+    const providers = {};
+    for (const [key, b] of Object.entries(byDeviceProvider)) {
+      const sep = key.indexOf('\u0001');
+      if (sep < 0 || key.slice(0, sep) !== dev) continue;
+      providers[key.slice(sep + 1)] = b;
+    }
+    return { deviceId: dev === 'local' ? null : dev, deviceName: dev === 'local' ? '本机' : (deviceNames[dev] || dev), byProvider: providers, ...bucket };
+  });
+  const result = { all:finalize(all), day:finalize(day), week:finalize(week), byProvider, byKey, byModel, bySource, byPage, devices: deviceList, recent:records.slice(-150).reverse() };
   result.health = healthSnapshot(result.all, result.day, result.week);
   return result;
 }
@@ -898,6 +1138,18 @@ async function localApi(req,res,url) {
   if(req.method==='GET'&&url.pathname==='/api/settings')return sendJson(res,200,{defaultSource:loadConfig().defaultSource||'',runtimeSettings:publicRuntimeSettings(),tokenGuard:publicTokenGuardStatus()});
   if(req.method==='PUT'&&url.pathname==='/api/settings/runtime'){try{const body=jsonParse((await requestBody(req)).toString(),'运行设置');return sendJson(res,200,{ok:true,runtimeSettings:updateRuntimeSettings(body),tokenGuard:publicTokenGuardStatus()});}catch(e){return sendJson(res,400,{error:e.message});}}
   if(req.method==='GET'&&url.pathname==='/api/token-guard')return sendJson(res,200,publicTokenGuardStatus());
+  const deviceRoute=url.pathname.match(/^\/api\/devices(?:\/([a-zA-Z0-9_-]+))?$/);
+  if(deviceRoute){const deviceId=deviceRoute[1];
+    if(req.method==='GET'&&!deviceId)return sendJson(res,200,{devices:devices().map(publicDevice)});
+    if(req.method==='POST'&&!deviceId){try{const body=jsonParse((await requestBody(req)).toString(),'设备配置');return sendJson(res,201,createDevice(body.name||'新设备'));}catch(e){return sendJson(res,400,{error:e.message});}}
+    if(deviceId&&req.method==='PUT'){try{const body=jsonParse((await requestBody(req)).toString(),'设备配置');const updated=updateDevice(deviceId,body);if(!updated)return sendJson(res,404,{error:'设备不存在'});return sendJson(res,200,updated);}catch(e){return sendJson(res,400,{error:e.message});}}
+    if(deviceId&&req.method==='DELETE'){if(!deleteDevice(deviceId))return sendJson(res,404,{error:'设备不存在'});return sendJson(res,200,{ok:true});}
+    return sendJson(res,405,{error:'不支持的方法'});}
+  if(url.pathname==='/api/sync/settings'){
+    if(req.method==='GET')return sendJson(res,200,{sync:publicSyncConfig()});
+    if(req.method==='PUT'){try{const body=jsonParse((await requestBody(req)).toString(),'同步设置');return sendJson(res,200,{sync:saveSyncConfig(body)});}catch(e){return sendJson(res,400,{error:e.message});}}
+    return sendJson(res,405,{error:'不支持的方法'});}
+  if(url.pathname==='/api/sync/status'){const cfg=syncConfig();return sendJson(res,200,{enabled:Boolean(cfg.targetUrl&&cfg.token),outboxLines:outboxLineCount(),sync:publicSyncConfig(),state:syncState});}
   if(req.method==='POST'&&url.pathname==='/api/token-guard/test-notification'){const sent=testWindowsTokenGuardNotification();return sendJson(res,sent?200:503,sent?{ok:true}:{error:'Windows 系统通知不可用'});}
   if(req.method==='POST'&&url.pathname==='/api/token-guard/ack'){try{const raw=await requestBody(req);const body=raw.length?jsonParse(raw.toString(),'告警确认'):{};return sendJson(res,200,{ok:true,acknowledged:acknowledgeTokenGuardAlert(normalizeSource(body.alertId)||''),tokenGuard:publicTokenGuardStatus()});}catch(e){return sendJson(res,400,{error:e.message});}}
   if(req.method==='POST'&&url.pathname==='/api/token-guard/unblock'){try{const body=jsonParse((await requestBody(req)).toString(),'解除熔断');if(body.confirm!==true)throw new Error('解除熔断需要明确确认');const source=cleanName(body.source,'来源名称');return sendJson(res,200,{ok:true,unblocked:unblockTokenGuardSource(source),tokenGuard:publicTokenGuardStatus()});}catch(e){return sendJson(res,400,{error:e.message});}}
@@ -909,7 +1161,7 @@ async function localApi(req,res,url) {
   if(sourceRouteMatch){const routeId=sourceRouteMatch[1];if(req.method==='GET'&&!routeId)return sendJson(res,200,{routes:sourceRoutes().map(publicSourceRoute)});if(req.method==='POST'&&!routeId){try{const body=jsonParse((await requestBody(req)).toString(),'来源路由');const config=loadConfig();const providerId=cleanName(body.providerId,'绑定 API',48).toLowerCase();if(!config.providers.some(p=>p.id===providerId))throw new Error('绑定 API 不存在，请先在服务商线路中添加');const route={id:cleanName(body.id,'来源路由 ID',48).toLowerCase(),name:cleanName(body.name,'来源名称'),providerId,createdAt:now(),updatedAt:now()};if(!id(route.id))throw new Error('来源路由 ID 只能使用字母、数字、- 或 _');if(config.sourceRoutes.some(x=>x.id===route.id))throw new Error('来源路由 ID 已存在');config.sourceRoutes.push(route);saveConfig(config);return sendJson(res,201,{route:publicSourceRoute(route)});}catch(e){return sendJson(res,400,{error:e.message});}}if(req.method==='DELETE'&&routeId){const config=loadConfig(),index=config.sourceRoutes.findIndex(x=>x.id===routeId);if(index<0)return sendJson(res,404,{error:'来源路由不存在'});config.sourceRoutes.splice(index,1);saveConfig(config);return sendJson(res,200,{ok:true});}return sendJson(res,405,{error:'不支持的来源路由操作'});}
   if(req.method==='GET'&&url.pathname==='/api/balances'){try{const snap=await refreshBalances(false);return sendJson(res,200,publicBalanceSnapshot(snap));}catch{return sendJson(res,500,{error:'余额查询失败'});}}
   if(req.method==='POST'&&url.pathname==='/api/balances/refresh'){const nowMs=Date.now();const remaining=Math.max(0,BALANCE_REFRESH_COOLDOWN_MS-(nowMs-lastManualRefreshAt));if(remaining>0){const snap=balanceSnapshot();return sendJson(res,200,{ok:true,cooledDown:true,cooldownMs:remaining,...(snap?publicBalanceSnapshot(snap):{})});}lastManualRefreshAt=nowMs;try{const snap=await refreshBalances(true);return sendJson(res,200,{ok:true,...publicBalanceSnapshot(snap)});}catch{return sendJson(res,500,{error:'余额刷新失败'});}}
-  if(req.method==='GET'&&url.pathname==='/api/stats'){try{const filters={from:url.searchParams.get('from')||'',to:url.searchParams.get('to')||'',providerId:url.searchParams.get('providerId')||'',keyFingerprint:url.searchParams.get('keyFingerprint')||'',model:url.searchParams.get('model')||'',source:url.searchParams.get('source')||'',page:url.searchParams.get('page')||''};const hasFilter=Object.values(filters).some(Boolean);const nowMs=Date.now();if(!hasFilter&&statsCache.payload&&statsCache.expiresAt>nowMs)return sendJson(res,200,statsCache.payload);const records=readRecords();const selected=filterRecords(records,filters),selectedAggregate=aggregate(selected);const payload={generatedAt:now(),providers:providers().map(publicProvider),defaultSource:loadConfig().defaultSource||'',runtimeSettings:publicRuntimeSettings(),tokenGuard:publicTokenGuardStatus(),sourceRoutes:sourceRoutes().map(publicSourceRoute),...aggregate(records),filtered:selectedAggregate.all,filteredHealth:selectedAggregate.health,filteredDimensions:{byProvider:selectedAggregate.byProvider,byKey:selectedAggregate.byKey,byModel:selectedAggregate.byModel,bySource:selectedAggregate.bySource,byPage:selectedAggregate.byPage,recent:selectedAggregate.recent},analytics:buildAnalytics(records,filters)};if(!hasFilter)statsCache={expiresAt:nowMs+1000,payload};return sendJson(res,200,payload);}catch(e){return sendJson(res,400,{error:e.message});}}
+  if(req.method==='GET'&&url.pathname==='/api/stats'){try{const filters={from:url.searchParams.get('from')||'',to:url.searchParams.get('to')||'',providerId:url.searchParams.get('providerId')||'',keyFingerprint:url.searchParams.get('keyFingerprint')||'',model:url.searchParams.get('model')||'',source:url.searchParams.get('source')||'',page:url.searchParams.get('page')||'',deviceId:url.searchParams.get('deviceId')||''};const hasFilter=Object.values(filters).some(Boolean);const nowMs=Date.now();if(!hasFilter&&statsCache.payload&&statsCache.expiresAt>nowMs)return sendJson(res,200,statsCache.payload);const records=readRecords();const selected=filterRecords(records,filters),selectedAggregate=aggregate(selected);const full=aggregate(records);const payload={generatedAt:now(),providers:providers().map(publicProvider),defaultSource:loadConfig().defaultSource||'',runtimeSettings:publicRuntimeSettings(),tokenGuard:publicTokenGuardStatus(),sourceRoutes:sourceRoutes().map(publicSourceRoute),...full,deviceStats:full.devices,devices:devices().map(publicDevice),filtered:selectedAggregate.all,filteredHealth:selectedAggregate.health,filteredDimensions:{byProvider:selectedAggregate.byProvider,byKey:selectedAggregate.byKey,byModel:selectedAggregate.byModel,bySource:selectedAggregate.bySource,byPage:selectedAggregate.byPage,recent:selectedAggregate.recent},analytics:buildAnalytics(records,filters)};if(!hasFilter)statsCache={expiresAt:nowMs+1000,payload};return sendJson(res,200,payload);}catch(e){return sendJson(res,400,{error:e.message});}}
   if(req.method==='GET'&&url.pathname==='/api/export.jsonl'){const content=fs.existsSync(LOG_FILE)?fs.readFileSync(LOG_FILE):'';res.writeHead(200,{'content-type':'application/x-ndjson; charset=utf-8','content-disposition':'attachment; filename="token-usage.jsonl"'});return res.end(content);}
   if(req.method==='GET'&&url.pathname==='/api/export.csv'){res.writeHead(200,{'content-type':'text/csv; charset=utf-8','content-disposition':'attachment; filename="token-usage.csv"'});return res.end('\ufeff'+exportCsv(readRecords()));}
   if(req.method==='POST'&&url.pathname==='/api/records/delete'){try{const body=jsonParse((await requestBody(req)).toString(),'删除条件');const filters={from:body.from||'',to:body.to||'',providerId:body.providerId||'',keyFingerprint:body.keyFingerprint||'',model:body.model||'',source:body.source||'',page:body.page||''};if(body.confirm!==true)throw new Error('删除操作需要明确确认');return sendJson(res,200,{ok:true,...deleteMatchingRecords(filters),archiveFile:ARCHIVE_FILE});}catch(e){return sendJson(res,400,{error:e.message});}}
@@ -1107,8 +1359,124 @@ function primaryStart(){
   process.on('SIGTERM',()=>primaryShutdown());
   console.log(`[supervisor] 主进程 ${process.pid} 已就绪（平滑重载模式）`);
 }
+// --- LAN sync receive server (8788, only /api/sync/*) ---
+let syncServerRef = null;
+const syncRateBuckets = new Map(); // ip -> {minute,count}
+function syncRateAllowed(ip) {
+  const m = Math.floor(Date.now() / 60000);
+  const b = syncRateBuckets.get(ip);
+  if (!b || b.minute !== m) { syncRateBuckets.set(ip, { minute: m, count: 1 }); return true; }
+  b.count++;
+  return b.count <= SYNC_RATE_LIMIT_PER_MIN;
+}
+function collectPull(after) {
+  return new Promise((resolve, reject) => {
+    const records = [];
+    try { for (const line of rawRecordLines(LOG_FILE)) { try { const r = JSON.parse(line); if (Number(r.globalSeq) && Number(r.globalSeq) > after) records.push(r); } catch {} } }
+    catch (e) { return reject(e); }
+    records.sort((a, b) => Number(a.globalSeq) - Number(b.globalSeq));
+    const page = records.slice(0, SYNC_PULL_LIMIT);
+    const cursor = page.length ? Number(page[page.length - 1].globalSeq) : after;
+    resolve({ ok: true, records: page, cursor });
+  });
+}
+function syncServerHandler(req, res) {
+  const url = new URL(req.url, `http://${HOST}:${SYNC_DEFAULT.port}`);
+  if (!url.pathname.startsWith('/api/sync/')) return sendJson(res, 404, { error: '未找到' });
+  const token = req.headers['x-sync-token'] || '';
+  const device = deviceFromSyncToken(token);
+  if (!device) return sendJson(res, 401, { error: '同步令牌无效' });
+  const ip = String(req.socket.remoteAddress || '');
+  if (url.pathname === '/api/sync/ping') return sendJson(res, 200, { ok: true, deviceId: device.id, deviceName: device.name, time: now() });
+  if (url.pathname === '/api/sync/info') return sendJson(res, 200, { ok: true, deviceId: device.id, deviceName: device.name, providers: providers().map(p => ({ id: p.id, name: p.name })), serverTime: now() });
+  if (url.pathname === '/api/sync/pull' && req.method === 'GET') {
+    const after = Number(url.searchParams.get('after')) || 0;
+    return collectPull(after).then(r => sendJson(res, 200, r)).catch(e => sendJson(res, 500, { error: e.message }));
+  }
+  if (url.pathname === '/api/sync/ingest' && req.method === 'POST') {
+    if (!syncRateAllowed(ip)) return sendJson(res, 429, { error: '限流：每分钟最多 ' + SYNC_RATE_LIMIT_PER_MIN + ' 次' });
+    return requestBody(req).then(raw => {
+      const body = jsonParse(raw.toString(), '同步数据');
+      const records = Array.isArray(body.records) ? body.records : [];
+      if (!records.length) return sendJson(res, 400, { error: 'records 为空' });
+      if (records.length > SYNC_BATCH_LIMIT) return sendJson(res, 400, { error: '单批超过 ' + SYNC_BATCH_LIMIT + ' 条' });
+      let accepted = 0, duplicates = 0;
+      for (const r of records) {
+        const s = sanitizeSyncRecord(r);
+        if (!s) continue;
+        if (syncSeen.has(s.recordId)) { duplicates++; continue; }
+        syncSeen.add(s.recordId);
+        s.deviceId = device.id; s.deviceName = device.name; s.globalSeq = syncSeqNext();
+        appendRecord(s);
+        accepted++;
+      }
+      device.lastSeenAt = now();
+      try { const config = loadConfig(); const d = config.devices && config.devices.find(x => x.id === device.id); if (d) { d.lastSeenAt = device.lastSeenAt; } saveConfig(config); } catch {}
+      return sendJson(res, 200, { ok: true, accepted, duplicates, cursor: syncSeq });
+    }).catch(e => sendJson(res, 400, { error: e.message }));
+  }
+  return sendJson(res, 405, { error: '不支持的方法' });
+}
+function startSyncServer() {
+  const cfg = syncConfig();
+  if (syncServerRef) { try { syncServerRef.close(); } catch {} syncServerRef = null; }
+  const s = http.createServer(syncServerHandler);
+  syncServerRef = s;
+  s.listen(cfg.port, cfg.host, () => { console.log(`[sync] 中央同步端口已启动 ${cfg.host}:${cfg.port}`); });
+  s.on('error', e => { console.error('[sync server]', e.message); });
+}
+async function runSyncCycle() {
+  const cfg = syncConfig();
+  if (!cfg.targetUrl || !cfg.token) return;
+  const base = cfg.targetUrl.replace(/\/$/, '');
+  const headers = { 'Content-Type': 'application/json', 'X-Sync-Token': cfg.token, 'User-Agent': 'token-usage-proxy-sync/1.0' };
+  try {
+    const lines = fs.existsSync(SYNC_OUTBOX_FILE) ? fs.readFileSync(SYNC_OUTBOX_FILE, 'utf8').split(/\r?\n/).filter(Boolean) : [];
+    if (lines.length) {
+      const batch = lines.slice(0, cfg.batchSize).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+      if (batch.length) {
+        const res = await fetch(base + '/api/sync/ingest', { method: 'POST', headers, body: JSON.stringify({ records: batch }), signal: AbortSignal.timeout(Math.max(15000, cfg.retrySeconds * 1000)) });
+        if (res.status >= 200 && res.status < 300) {
+          const remaining = lines.slice(batch.length);
+          fs.writeFileSync(SYNC_OUTBOX_FILE, remaining.length ? remaining.join('\n') + '\n' : '', { encoding: 'utf8', mode: 0o600 });
+        } else { const txt = await res.text().catch(() => ''); throw new Error('上传失败 HTTP ' + res.status + ' ' + txt.slice(0, 120)); }
+      }
+    }
+    const res2 = await fetch(base + '/api/sync/pull?after=' + Number(syncState.cursor || 0), { headers, signal: AbortSignal.timeout(Math.max(15000, cfg.retrySeconds * 1000)) });
+    if (res2.status >= 200 && res2.status < 300) {
+      const data = await res2.json();
+      if (data && Array.isArray(data.records)) {
+        for (const r of data.records) {
+          if (!r || !r.recordId || syncSeen.has(r.recordId)) continue;
+          syncSeen.add(r.recordId);
+          fs.appendFileSync(SYNC_ARCHIVE_FILE, JSON.stringify({ at: r.at, recordId: r.recordId, globalSeq: Number(r.globalSeq) || null, deviceId: r.deviceId || null, deviceName: r.deviceName || null, providerId: r.providerId, providerName: r.providerName, source: r.source, model: r.model, status: r.status, durationMs: r.durationMs, requestBodyBytes: r.requestBodyBytes, sourceType: r.sourceType, sourceMode: r.sourceMode || 'synced', usage: r.usage }) + '\n', { encoding: 'utf8', mode: 0o600 });
+        }
+        syncState.cursor = Number(data.cursor || syncState.cursor);
+      }
+    } else { throw new Error('拉取失败 HTTP ' + res2.status); }
+    syncState.lastError = null;
+  } catch (e) {
+    syncState.lastError = e.message;
+    console.error('[sync]', e.message);
+  }
+  syncState.lastSyncAt = new Date().toISOString();
+  saveSyncState();
+}
+let syncTimerRef = null;
+function startSyncSender() {
+  if (syncTimerRef) { clearInterval(syncTimerRef); syncTimerRef = null; }
+  const cfg = syncConfig();
+  if (!cfg.targetUrl || !cfg.token) return;
+  syncTimerRef = setInterval(() => { runSyncCycle().catch(e => console.error('[sync]', e.message)); }, Math.max(5, cfg.intervalSeconds) * 1000);
+  if (syncTimerRef.unref) syncTimerRef.unref();
+  const first = setTimeout(() => { runSyncCycle().catch(e => console.error('[sync]', e.message)); }, 3000);
+  if (first.unref) first.unref();
+}
 function workerStart(){
-  loadConfig();loadBalanceCache();loadTokenGuardState();synchronizeArchiveFromUsage();repairCorruptedDimensions();
+  loadConfig();loadBalanceCache();loadTokenGuardState();synchronizeArchiveFromUsage();repairCorruptedDimensions();loadSyncState();loadSyncIndex();
+  const syncCfg=loadConfig().sync||{};
+  if(syncCfg.listen===true)startSyncServer();
+  startSyncSender();
   const server=http.createServer(serverHandler);
   serverRef=server;
   server.listen(PORT,HOST,()=>{
@@ -1122,6 +1490,7 @@ function workerStart(){
       controlStatus.phase='draining';
       console.log(`[worker ${process.pid}] 收到排空指令，停止接收新连接`);
       try{ if(typeof server.closeIdleConnections==='function') server.closeIdleConnections(); }catch{}
+      try{ if(syncServerRef) syncServerRef.close(); }catch{}
       server.close(()=>process.exit(0));
       const drainMs=Math.min(Math.max(WORKER_DRAIN_MIN_MS,(runtimeSettingNumber('upstreamTimeoutSeconds')*1000)+30000),WORKER_DRAIN_MAX_MS);
       setTimeout(()=>{ console.log(`[worker ${process.pid}] 排空超时，强制退出`); process.exit(0); },drainMs).unref();
@@ -1153,4 +1522,4 @@ function start(){
   return serverRef;
 }
 if(require.main===module)start();
-module.exports={normalizeUsage,aggregate,filterRecords,buildAnalytics,dateRange,detectSource,detectPage,displayDimensionValue,displayPageValue,repairCorruptedDimensions,relabelUnmarkedRecords,deleteMatchingRecords,synchronizeArchiveFromUsage,encryptSecret,decryptSecret,loadConfig,publicProvider,publicRuntimeSettings,updateRuntimeSettings,runtimeSettingsFrom,balanceAdapterFor,fetchProviderBalance,fetchAllBalances,refreshBalances,balanceSnapshot,publicBalanceSnapshot,tokenGuardSettings,tokenGuardUncachedTokens,registerTokenGuardRequest,applyTokenGuardUsage,activeTokenGuardBlock,triggerTokenGuard,acknowledgeTokenGuardAlert,unblockTokenGuardSource,publicTokenGuardStatus,serverHandler,start};
+module.exports={normalizeUsage,aggregate,filterRecords,buildAnalytics,dateRange,detectSource,detectPage,displayDimensionValue,displayPageValue,repairCorruptedDimensions,relabelUnmarkedRecords,deleteMatchingRecords,synchronizeArchiveFromUsage,encryptSecret,decryptSecret,loadConfig,publicProvider,publicRuntimeSettings,updateRuntimeSettings,runtimeSettingsFrom,balanceAdapterFor,fetchProviderBalance,fetchAllBalances,refreshBalances,balanceSnapshot,publicBalanceSnapshot,tokenGuardSettings,tokenGuardUncachedTokens,registerTokenGuardRequest,applyTokenGuardUsage,activeTokenGuardBlock,triggerTokenGuard,acknowledgeTokenGuardAlert,unblockTokenGuardSource,publicTokenGuardStatus,serverHandler,start,syncConfig,publicSyncConfig,saveSyncConfig,devices,createDevice,updateDevice,deleteDevice,publicDevice,deviceFromSyncToken,sanitizeSyncRecord,collectPull,syncSeqNext,getSyncSeq:()=>syncSeq,getSyncSeen:()=>syncSeen,getSyncState:()=>syncState,setSyncState:v=>{syncState={...syncState,...v};},loadSyncState,loadSyncIndex,syncOutboxAppend,outboxLineCount,runSyncCycle};

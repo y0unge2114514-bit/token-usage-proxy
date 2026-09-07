@@ -16,6 +16,19 @@
     "tokenGuardNotifyCooldownMinutes": 15
   },
   "sourceRoutes": [],
+  "devices": [],
+  "sync": {
+    "listen": false,
+    "host": "0.0.0.0",
+    "port": 8788,
+    "targetUrl": "",
+    "token": "",
+    "deviceName": "",
+    "intervalSeconds": 30,
+    "batchSize": 500,
+    "retrySeconds": 60,
+    "maxQueuedRecords": 100000
+  },
   "providers": [
     {
       "id": "deepseek",

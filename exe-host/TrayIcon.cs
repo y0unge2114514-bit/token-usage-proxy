@@ -31,6 +31,7 @@ namespace TokenUsageCenter;
         menu.Items.Add("打开监控窗", null, (_, _) => ShowWindow());
         menu.Items.Add("显示设置", null, (_, _) => _window.OpenDisplaySettings());
         menu.Items.Add("打开完整仪表盘", null, (_, _) => _window.OpenDashboard());
+        menu.Items.Add("同步配置（局域网）", null, (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("http://127.0.0.1:8787/#sync") { UseShellExecute = true }));
         menu.Items.Add("平滑重载网关", null, async (_, _) => await _gateway.ReloadAsync());
         menu.Items.Add("完全关闭网关", null, async (_, _) => { if (System.Windows.MessageBox.Show("确定完全关闭本机网关？", "Token Usage Center", MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes) await _gateway.ShutdownAsync(); });
         menu.Items.Add(new Forms.ToolStripSeparator());
